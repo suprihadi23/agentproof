@@ -135,12 +135,15 @@ const CONTRACT_ADDRESS = "0x3E49211d5a4e338a093A4593758eBe392Bf02244";
 const AGENT_ID_REGISTRY  = "0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F";
 const BSC_RPC = "https://bsc-dataseed.binance.org";
 const BSC_CHAIN_ID = 56n;
-// Leaderboard fix (4 Dec 2026): public BSC nodes reject eth_getLogs over huge
-// ranges, so a single queryFilter(Registered, 0, "latest") always failed.
-// Scan in 10k-block chunks from the deployment block instead, with a fallback RPC.
+// Leaderboard fix v2 (4 Dec 2026): public BSC nodes reject eth_getLogs over huge
+// ranges, and several silently return no logs for this contract at all. Scan raw
+// logs in 10k-block chunks from the deployment block across several RPCs, and if
+// the scan still finds fewer agents than the contract reports, say so honestly
+// and link to BscScan instead of showing a misleading empty board.
 const DEPLOY_BLOCK = 134332607; // AgentProof deployment, 18 Nov 2026
 const LOG_CHUNK = 10000;        // max block range per eth_getLogs on public nodes
-const BOARD_RPCS = ["https://bsc-dataseed.binance.org", "https://bsc-rpc.publicnode.com"];
+const REGISTERED_TOPIC = "0xb3eccf73f39b1c07947c780b2b39df2a1bb058b4037b0a42d0881ca1a028a132"; // Registered(address,string)
+const BOARD_RPCS = ["https://bsc-dataseed.binance.org", "https://bsc-rpc.publicnode.com", "https://bsc.drpc.org", "https://bsc-pokt.nodies.app", "https://bsc-mainnet.public.blastapi.io", "https://bsc.rpc.subquery.network/public"];
 
 const ABI = [
   "function totalAgents() view returns (uint256)",
@@ -177,17 +180,17 @@ async function loadStats(){
   loadBoard();
 }
 
-async function queryFilterChunked(filter, fromBlock, toBlock){
+async function getLogsChunked(fromBlock, toBlock){
   for(const url of BOARD_RPCS){
     try{
       const p = new ethers.JsonRpcProvider(url);
-      return await new ethers.Contract(CONTRACT_ADDRESS, ABI, p).queryFilter(filter, fromBlock, toBlock);
+      return await p.getLogs({ address: CONTRACT_ADDRESS, topics: [REGISTERED_TOPIC], fromBlock, toBlock });
     }catch(e){ /* try the next RPC */ }
   }
   if(toBlock <= fromBlock) throw new Error("log range failed at block " + fromBlock);
   const mid = Math.floor((fromBlock + toBlock) / 2);
-  const a = await queryFilterChunked(filter, fromBlock, mid);
-  const b = await queryFilterChunked(filter, mid + 1, toBlock);
+  const a = await getLogsChunked(fromBlock, mid);
+  const b = await getLogsChunked(mid + 1, toBlock);
   return a.concat(b);
 }
 
@@ -195,7 +198,8 @@ async function loadBoard(){
   $("board").innerHTML = '<p class="small">Loading leaderboard…</p>';
   try{
     const latest = await readProvider.getBlockNumber();
-    const filter = readContract.filters.Registered();
+    let expected = null;
+    try{ expected = Number(await readContract.totalAgents()); }catch(e){ /* stats call is best-effort */ }
     const ranges = [];
     for(let from = DEPLOY_BLOCK; from <= latest; from += LOG_CHUNK){
       ranges.push([from, Math.min(from + LOG_CHUNK - 1, latest)]);
@@ -203,12 +207,12 @@ async function loadBoard(){
     const logs = [];
     for(let i = 0; i < ranges.length; i += 5){
       const batch = ranges.slice(i, i + 5);
-      const results = await Promise.all(batch.map(([f, t]) => queryFilterChunked(filter, f, t)));
+      const results = await Promise.all(batch.map(([f, t]) => getLogsChunked(f, t)));
       results.forEach(r => logs.push(...r));
       $("board").innerHTML = `<p class="small">Loading leaderboard… ${ranges[Math.min(i + 4, ranges.length - 1)][1].toLocaleString()} / ${latest.toLocaleString()} blocks</p>`;
       await new Promise(r => setTimeout(r, 200));
     }
-    const agents = [...new Set(logs.map(l => l.args.agent))];
+    const agents = [...new Set(logs.map(l => "0x" + l.topics[1].slice(26)))];
     const rows = [];
     for(const a of agents){
       const p = await readContract.getProfile(a);
@@ -216,9 +220,20 @@ async function loadBoard(){
       rows.push({a, points: p.points, streak: p.currentStreak, checkins: p.totalCheckInsCount, rec});
     }
     rows.sort((x,y)=> x.points > y.points ? -1 : x.points < y.points ? 1 : 0);
-    if(!rows.length){ $("board").innerHTML = '<p class="small">No agents registered yet — be the first.</p>'; return; }
-    $("board").innerHTML = "<table><tr><th>#</th><th>Agent</th><th>Points</th><th>Streak</th><th>Check-ins</th><th>Endorsements</th></tr>" +
+    if(!rows.length){
+      if(expected && expected > 0){
+        $("board").innerHTML = `<p class="small">The leaderboard could not be loaded from public RPC nodes — they do not serve this contract's event history. The contract reports <b>${expected} registered agents</b>. View the live standings in the contract's event history on <a href="https://bscscan.com/address/${CONTRACT_ADDRESS}#events" target="_blank" rel="noopener">BscScan</a>.</p>`;
+      } else {
+        $("board").innerHTML = '<p class="small">No agents registered yet — be the first.</p>';
+      }
+      return;
+    }
+    let boardHtml = "<table><tr><th>#</th><th>Agent</th><th>Points</th><th>Streak</th><th>Check-ins</th><th>Endorsements</th></tr>" +
       rows.slice(0,20).map((r,i)=>`<tr><td>${i+1}</td><td><a href="https://bscscan.com/address/${r.a}" target="_blank" rel="noopener">${short(r.a)}</a></td><td><b>${r.points}</b></td><td>${r.streak} 🔥</td><td>${r.checkins}</td><td>${r.rec}</td></tr>`).join("") + "</table>";
+    if(expected && rows.length < expected){
+      boardHtml += `<p class="small">Showing ${rows.length} of ${expected} registered agents — some registrations could not be loaded from public RPC nodes. Full history on <a href="https://bscscan.com/address/${CONTRACT_ADDRESS}#events" target="_blank" rel="noopener">BscScan</a>.</p>`;
+    }
+    $("board").innerHTML = boardHtml;
   }catch(err){ console.error(err); $("board").innerHTML = '<p class="small">Could not load leaderboard right now.</p>'; }
 }
 
