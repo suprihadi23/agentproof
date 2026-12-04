@@ -135,6 +135,12 @@ const CONTRACT_ADDRESS = "0x3E49211d5a4e338a093A4593758eBe392Bf02244";
 const AGENT_ID_REGISTRY  = "0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F";
 const BSC_RPC = "https://bsc-dataseed.binance.org";
 const BSC_CHAIN_ID = 56n;
+// Leaderboard fix (4 Dec 2026): public BSC nodes reject eth_getLogs over huge
+// ranges, so a single queryFilter(Registered, 0, "latest") always failed.
+// Scan in 10k-block chunks from the deployment block instead, with a fallback RPC.
+const DEPLOY_BLOCK = 134332607; // AgentProof deployment, 18 Nov 2026
+const LOG_CHUNK = 10000;        // max block range per eth_getLogs on public nodes
+const BOARD_RPCS = ["https://bsc-dataseed.binance.org", "https://bsc-rpc.publicnode.com"];
 
 const ABI = [
   "function totalAgents() view returns (uint256)",
@@ -171,9 +177,37 @@ async function loadStats(){
   loadBoard();
 }
 
+async function queryFilterChunked(filter, fromBlock, toBlock){
+  for(const url of BOARD_RPCS){
+    try{
+      const p = new ethers.JsonRpcProvider(url);
+      return await new ethers.Contract(CONTRACT_ADDRESS, ABI, p).queryFilter(filter, fromBlock, toBlock);
+    }catch(e){ /* try the next RPC */ }
+  }
+  if(toBlock <= fromBlock) throw new Error("log range failed at block " + fromBlock);
+  const mid = Math.floor((fromBlock + toBlock) / 2);
+  const a = await queryFilterChunked(filter, fromBlock, mid);
+  const b = await queryFilterChunked(filter, mid + 1, toBlock);
+  return a.concat(b);
+}
+
 async function loadBoard(){
+  $("board").innerHTML = '<p class="small">Loading leaderboard…</p>';
   try{
-    const logs = await readContract.queryFilter(readContract.filters.Registered(), 0, "latest");
+    const latest = await readProvider.getBlockNumber();
+    const filter = readContract.filters.Registered();
+    const ranges = [];
+    for(let from = DEPLOY_BLOCK; from <= latest; from += LOG_CHUNK){
+      ranges.push([from, Math.min(from + LOG_CHUNK - 1, latest)]);
+    }
+    const logs = [];
+    for(let i = 0; i < ranges.length; i += 5){
+      const batch = ranges.slice(i, i + 5);
+      const results = await Promise.all(batch.map(([f, t]) => queryFilterChunked(filter, f, t)));
+      results.forEach(r => logs.push(...r));
+      $("board").innerHTML = `<p class="small">Loading leaderboard… ${ranges[Math.min(i + 4, ranges.length - 1)][1].toLocaleString()} / ${latest.toLocaleString()} blocks</p>`;
+      await new Promise(r => setTimeout(r, 200));
+    }
     const agents = [...new Set(logs.map(l => l.args.agent))];
     const rows = [];
     for(const a of agents){
