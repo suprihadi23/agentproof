@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KRAIN Testnet — Helper Send & Deploy</title>
+<style>
+  body{font-family:system-ui,Arial,sans-serif;max-width:640px;margin:24px auto;padding:0 16px;background:#0b0e14;color:#e6e9ef}
+  h1{font-size:20px} .card{background:#141926;border:1px solid #26314a;border-radius:12px;padding:16px;margin:12px 0}
+  button{background:#3b82f6;color:#fff;border:0;border-radius:8px;padding:12px 16px;font-size:15px;width:100%;margin:6px 0;cursor:pointer}
+  button:disabled{background:#475069;cursor:not-allowed}
+  .mono{font-family:ui-monospace,monospace;word-break:break-all;font-size:13px}
+  .ok{color:#4ade80}.bad{color:#f87171}.muted{color:#94a3b8}
+  a{color:#93c5fd}
+</style>
+</head>
+<body>
+<h1>KRAIN Testnet Phase 1 — Helper</h1>
+<p class="muted">Halaman ini menghubungkan wallet MetaMask kamu, meminta pindah ke KRAIN Testnet (Chain ID 412346) dari halaman ini sendiri, lalu menyediakan tombol Kirim &amp; Deploy. Semua testnet — tidak ada dana asli. Kamu hanya perlu menyetujui popup MetaMask yang muncul.</p>
+
+<div class="card">
+  <div>Akun terhubung: <span id="acct" class="mono">belum</span></div>
+  <div>Chain aktif: <span id="chain" class="mono">belum</span></div>
+  <div>Saldo KRAIN Testnet: <span id="bal" class="mono">-</span></div>
+  <div id="warn" class="bad"></div>
+</div>
+
+<button id="btnConnect">1) Connect MetaMask + Pindah ke KRAIN Testnet</button>
+<button id="btnSend" disabled>2) Kirim 0.001 test ETH ke Agentic Wallet (0xe0b0…95c2)</button>
+<button id="btnDeploy" disabled>3) Deploy Kontrak Test</button>
+
+<div class="card">
+  <div>Hasil kirim: <span id="sendOut" class="mono muted">-</span></div>
+  <div>Hasil deploy: <span id="deployOut" class="mono muted">-</span></div>
+</div>
+
+<script>
+const EXPECTED = '0x808a172bae157709e4b90f516808242f33884269';
+const DEST = '0xe0b00a56904247ca5ce23640037488b2dc4955c2';
+const CHAIN_ID = '0x64aba'; // 412346
+const EXPLORER = 'https://testnet-explorer.krain.ai';
+let provider = null, account = null;
+const providers = [];
+window.addEventListener('eip6963:announceProvider', (e) => { providers.push(e.detail); });
+window.dispatchEvent(new Event('eip6963:requestProvider'));
+
+function pickProvider(){
+  const mm = providers.find(p => (p.info && p.info.name || '').toLowerCase().includes('metamask'));
+  if (mm) return mm.provider;
+  if (window.ethereum && window.ethereum.providers) {
+    const m = window.ethereum.providers.find(p => p.isMetaMask && !p.isRabby);
+    if (m) return m;
+  }
+  if (window.ethereum && window.ethereum.isMetaMask) return window.ethereum;
+  return null;
+}
+const $ = id => document.getElementById(id);
+function setStatus(){
+  $('acct').textContent = account || 'belum';
+  $('warn').textContent = (account && account.toLowerCase() !== EXPECTED)
+    ? 'PERINGATAN: akun terhubung BUKAN 0x808a…4269. Jangan lanjut — ganti akun di MetaMask dulu.' : '';
+  const ok = account && account.toLowerCase() === EXPECTED;
+  $('btnSend').disabled = !ok; $('btnDeploy').disabled = !ok;
+}
+async function refresh(){
+  if (!provider || !account) return;
+  const cid = await provider.request({method:'eth_chainId'});
+  $('chain').textContent = cid + ' (' + parseInt(cid,16) + ')' + (cid === CHAIN_ID ? ' — KRAIN Testnet ✓' : ' — BUKAN KRAIN!');
+  if (cid === CHAIN_ID) {
+    const bal = await provider.request({method:'eth_getBalance', params:[account,'latest']});
+    $('bal').textContent = (Number(BigInt(bal)) / 1e18) + ' test ETH';
+  }
+}
+$('btnConnect').onclick = async () => {
+  try {
+    provider = pickProvider();
+    if (!provider) { alert('MetaMask tidak ditemukan di browser ini. Buka halaman ini di Chrome desktop tempat MetaMask terpasang.'); return; }
+    const accts = await provider.request({method:'eth_requestAccounts'});
+    account = accts[0];
+    await provider.request({method:'wallet_addEthereumChain', params:[{
+      chainId: CHAIN_ID, chainName: 'KRAIN Testnet',
+      rpcUrls: ['https://testnet-rpc.krain.ai'],
+      nativeCurrency: {name:'ETH', symbol:'ETH', decimals:18},
+      blockExplorerUrls: [EXPLORER]
+    }]});
+    setStatus(); await refresh();
+  } catch(e){ alert('Connect/switch gagal: ' + (e.message || e)); }
+};
+async function waitReceipt(hash){
+  for (let i=0;i<60;i++){
+    const r = await provider.request({method:'eth_getTransactionReceipt', params:[hash]});
+    if (r) return r;
+    await new Promise(res=>setTimeout(res,3000));
+  }
+  return null;
+}
+$('btnSend').onclick = async () => {
+  try {
+    await refresh();
+    const cid = await provider.request({method:'eth_chainId'});
+    if (cid !== CHAIN_ID) { alert('Chain masih bukan KRAIN Testnet. Klik tombol 1 dulu.'); return; }
+    const hash = await provider.request({method:'eth_sendTransaction', params:[{
+      from: account, to: DEST, value: '0x38d7ea4c68000' // 0.001 ETH
+    }]});
+    $('sendOut').innerHTML = 'tx: <a target="_blank" href="'+EXPLORER+'/tx/'+hash+'">'+hash+'</a> — menunggu konfirmasi…';
+    const rc = await waitReceipt(hash);
+    $('sendOut').innerHTML = 'tx: <a target="_blank" href="'+EXPLORER+'/tx/'+hash+'">'+hash+'</a> — ' + (rc && rc.status === '0x1' ? '<span class="ok">SUCCESS ✓</span>' : 'cek di explorer');
+    await refresh();
+  } catch(e){ alert('Kirim gagal: ' + (e.message || e)); }
+};
+$('btnDeploy').onclick = async () => {
+  try {
+    const cid = await provider.request({method:'eth_chainId'});
+    if (cid !== CHAIN_ID) { alert('Chain masih bukan KRAIN Testnet. Klik tombol 1 dulu.'); return; }
+    // Kontrak test minimal: menjawab 42 (0x2a) untuk setiap panggilan.
+    const bytecode = '0x600a600c600039600a6000f3602a60005260206000f3';
+    const hash = await provider.request({method:'eth_sendTransaction', params:[{ from: account, data: bytecode }]});
+    $('deployOut').innerHTML = 'deploy tx: <a target="_blank" href="'+EXPLORER+'/tx/'+hash+'">'+hash+'</a> — menunggu konfirmasi…';
+    const rc = await waitReceipt(hash);
+    if (rc && rc.contractAddress) {
+      $('deployOut').innerHTML = 'deploy tx: <a target="_blank" href="'+EXPLORER+'/tx/'+hash+'">'+hash+'</a><br>contract: <a target="_blank" href="'+EXPLORER+'/address/'+rc.contractAddress+'">'+rc.contractAddress+'</a> — ' + (rc.status === '0x1' ? '<span class="ok">SUCCESS ✓</span>' : 'cek di explorer');
+    } else {
+      $('deployOut').innerHTML = 'deploy tx terkirim, alamat kontrak belum terbaca — cek tx di explorer.';
+    }
+    await refresh();
+  } catch(e){ alert('Deploy gagal: ' + (e.message || e)); }
+};
+</script>
+</body>
+</html>
